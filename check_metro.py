@@ -1,183 +1,230 @@
 #!/usr/bin/env python3
 """
-Vigia os horários do Metro do Porto (via GTFS) e avisa por email quando a
-hora do teu metro muda. Só depende da biblioteca-padrão do Python.
-
-Configuração por variáveis de ambiente (no GitHub Actions, via Secrets):
-  Obrigatórias:
-    METRO_STOP        nome da paragem, como está no GTFS (ex.: "Fórum Maia")
-    METRO_HEADSIGN    destino/sentido (ex.: "Campanhã", "Póvoa de Varzim")
-    SMTP_USER, SMTP_PASS, MAIL_TO   (para enviar o email)
-  Opcionais:
-    METRO_LINE        nº da linha (ex.: "C", "B"); vazio = todas as linhas
-    METRO_WINDOW_START / METRO_WINDOW_END   janela de horas (default 07:45–08:45)
-    METRO_GTFS_URL    força um URL de GTFS; vazio = descobre na página
-    SMTP_HOST, SMTP_PORT, MAIL_FROM
+Metro do Porto watcher — um email por execução, GTFS tem prioridade.
+  1) GTFS: calcula a hora do teu metro; avisa com a hora nova quando MUDA
+     (alterações permanentes).
+  2) Página 337: quando aparece um PDF de horário novo, confirma se é de
+     DIAS ÚTEIS e, se for, EXTRAI a tua hora real desse PDF (alterações
+     temporárias de obras, que o GTFS não reflete). Se não conseguir ler o
+     PDF, avisa à mesma com o link ("vai verificar"). Nunca fica em silêncio.
+Regra anti-spam: se o GTFS mudou, manda só o email do GTFS.
+Requisitos: stdlib + PyMuPDF (pip install pymupdf) para ler os PDFs.
 """
 import csv, io, json, os, re, smtplib, sys, zipfile, datetime, unicodedata
 import urllib.request
 from urllib.parse import urljoin
 from email.message import EmailMessage
 
-# ---------- Configuração ----------
 PAGE_URL   = os.environ.get("METRO_PAGE_URL", "https://www.metrodoporto.pt/pages/337")
-GTFS_URL   = os.environ.get("METRO_GTFS_URL", "").strip()   # vazio = descobre na página
-STOP_NAME  = os.environ.get("METRO_STOP", "").strip()       # obrigatório
-HEADSIGN   = os.environ.get("METRO_HEADSIGN", "").strip()   # obrigatório
-LINE       = os.environ.get("METRO_LINE", "").strip()       # opcional; vazio = todas
+GTFS_URL   = os.environ.get("METRO_GTFS_URL", "").strip()
+WATCH_URL  = os.environ.get("METRO_WATCH_URL", "https://www.metrodoporto.pt/pages/337").strip()
+STOP_NAME  = os.environ.get("METRO_STOP", "").strip()
+HEADSIGN   = os.environ.get("METRO_HEADSIGN", "").strip()
+LINE       = os.environ.get("METRO_LINE", "").strip()
 WIN_START  = os.environ.get("METRO_WINDOW_START", "07:45")
 WIN_END    = os.environ.get("METRO_WINDOW_END", "08:45")
 STATE_FILE = os.environ.get("METRO_STATE_FILE", "state.json")
-
 UA = {"User-Agent": "Mozilla/5.0 (metro-watch; +github-actions)"}
 
 def norm(s):
-    s = s or ""
-    s = unicodedata.normalize("NFKD", s)
+    s = unicodedata.normalize("NFKD", s or "")
     return "".join(c for c in s if not unicodedata.combining(c)).lower().strip()
-
+def mins(t): h, m = t.split(":")[:2]; return int(h)*60 + int(m)
 def fetch(url):
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read()
+    with urllib.request.urlopen(req, timeout=90) as r: return r.read()
 
 def discover_gtfs_url(page_url):
     html = fetch(page_url).decode("utf-8", "replace")
     m = re.search(r'href="([^"]*gtfs[^"]*\.zip|[^"]*google_transit[^"]*\.zip)"', html, re.I)
-    if not m:
-        raise RuntimeError("Não encontrei o link do GTFS na página.")
+    if not m: raise RuntimeError("Não encontrei o link do GTFS na página.")
     return urljoin(page_url, m.group(1))
+def fetch_pdf_links(url):
+    html = fetch(url).decode("utf-8", "replace")
+    return sorted({urljoin(url, h) for h in re.findall(r'href="([^"]+\.pdf)"', html, re.I)})
 
+# ---------- GTFS ----------
 def load_gtfs(data):
-    z = zipfile.ZipFile(io.BytesIO(data))
-    names = set(z.namelist())
-    tables = {}
-    for t in ["stops", "routes", "trips", "stop_times", "calendar", "calendar_dates"]:
+    z = zipfile.ZipFile(io.BytesIO(data)); names = set(z.namelist()); tables = {}
+    for t in ["stops","routes","trips","stop_times","calendar","calendar_dates"]:
         fn = t + ".txt"
         if fn in names:
             with z.open(fn) as f:
                 tables[t] = list(csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig")))
-        else:
-            tables[t] = []
+        else: tables[t] = []
     return tables
-
-def to_minutes(hms):
-    p = hms.strip().split(":")
-    return int(p[0]) * 60 + int(p[1])
-
 def active_services(tables, date):
     ymd = date.strftime("%Y%m%d")
-    cols = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"]
-    wd = cols[date.weekday()]
+    wd = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"][date.weekday()]
     active = set()
     for row in tables["calendar"]:
-        if row.get("start_date","") <= ymd <= row.get("end_date","") and row.get(wd) == "1":
+        if row.get("start_date","") <= ymd <= row.get("end_date","") and row.get(wd)=="1":
             active.add(row["service_id"])
     for row in tables["calendar_dates"]:
-        if row.get("date") == ymd:
-            if row.get("exception_type") == "1": active.add(row["service_id"])
-            elif row.get("exception_type") == "2": active.discard(row["service_id"])
+        if row.get("date")==ymd:
+            if row.get("exception_type")=="1": active.add(row["service_id"])
+            elif row.get("exception_type")=="2": active.discard(row["service_id"])
     return active
-
 def next_weekday(d):
-    while d.weekday() >= 5:          # 5=sáb, 6=dom
-        d += datetime.timedelta(days=1)
+    while d.weekday()>=5: d += datetime.timedelta(days=1)
     return d
-
-def stop_matches(stop_name):
-    toks = norm(STOP_NAME).split()
-    n = norm(stop_name)
-    return all(tok in n for tok in toks)
-
+def stop_matches(name):
+    n = norm(name); return all(tok in n for tok in norm(STOP_NAME).split())
 def compute_times(tables):
-    ref = next_weekday(datetime.date.today())
-    services = active_services(tables, ref)
-
+    ref = next_weekday(datetime.date.today()); services = active_services(tables, ref)
     route_ids = None
     if LINE:
-        route_ids = {r["route_id"] for r in tables["routes"]
-                     if norm(r.get("route_short_name","")) == norm(LINE)}
-
+        route_ids = {r["route_id"] for r in tables["routes"] if norm(r.get("route_short_name",""))==norm(LINE)}
     stop_ids = {s["stop_id"] for s in tables["stops"] if stop_matches(s.get("stop_name",""))}
-
-    def trip_ok(t):
+    def ok(t):
         if t.get("service_id") not in services: return False
         if route_ids is not None and t.get("route_id") not in route_ids: return False
         return norm(HEADSIGN) in norm(t.get("trip_headsign",""))
-
-    trip_ids = {t["trip_id"] for t in tables["trips"] if trip_ok(t)}
-
-    lo, hi = to_minutes(WIN_START), to_minutes(WIN_END)
-    times = set()
+    trip_ids = {t["trip_id"] for t in tables["trips"] if ok(t)}
+    lo, hi = mins(WIN_START), mins(WIN_END); out = set()
     for st in tables["stop_times"]:
         if st.get("trip_id") in trip_ids and st.get("stop_id") in stop_ids:
             dep = st.get("departure_time") or st.get("arrival_time")
-            if dep and lo <= to_minutes(dep) <= hi:
-                h, m = dep.split(":")[:2]
-                times.add(f"{int(h):02d}:{int(m):02d}")
-    return sorted(times), ref.isoformat(), len(stop_ids), len(trip_ids)
+            if dep and lo <= mins(dep) <= hi:
+                h, m = dep.split(":")[:2]; out.add(f"{int(h):02d}:{int(m):02d}")
+    return sorted(out), ref.isoformat()
+
+# ---------- PDF temporário ----------
+def pdf_weekday_times(pdf_bytes):
+    """Lê um PDF de horários; se for de DIAS ÚTEIS, devolve a lista de horas da
+    paragem/sentido/linha na janela. Devolve (None, motivo) se não der."""
+    try:
+        import pymupdf as fitz
+    except Exception:
+        return None, "PyMuPDF não instalado"
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception as e:
+        return None, f"PDF ilegível: {e}"
+    full = " ".join(doc[i].get_text() for i in range(doc.page_count))
+    if "Dias Úteis" not in full and "Dias Uteis" not in norm(full).title():
+        if "dias uteis" not in norm(full):
+            return None, "não é de dias úteis"
+    # página da linha+sentido (casa "sentido <destino>" com espaços colapsados)
+    target_pg = None
+    for i in range(doc.page_count):
+        head = re.sub(r'\s+', ' ', norm(doc[i].get_text()[:230]))
+        if f"sentido {norm(HEADSIGN)}" in head and (not LINE or norm(LINE) in head.split()):
+            target_pg = doc[i]; break
+    if target_pg is None:
+        return None, "não encontrei a página da linha/sentido"
+    words = target_pg.get_text("words")
+    # colunas de horas
+    time_x = sorted(round(w[0]) for w in words if re.fullmatch(r'\d{1,2}:\d{2}', w[4]))
+    if not time_x: return None, "sem horas na página"
+    cols = []
+    for x in time_x:
+        if not cols or x-cols[-1][-1] > 8: cols.append([x])
+        else: cols[-1].append(x)
+    centers = [sum(c)//len(c) for c in cols]
+    def header_for(cx):
+        toks = sorted((w[1], w[4]) for w in words if w[1] < 155 and abs(w[0]-cx) <= 6
+                      and not re.fullmatch(r'\d{1,2}:\d{2}', w[4]))
+        return " ".join(t for _, t in toks)
+    toks_needed = norm(STOP_NAME).split()
+    target_x = next((cx for cx in centers if all(tok in norm(header_for(cx)) for tok in toks_needed)), None)
+    if target_x is None: return None, "não encontrei a coluna da paragem"
+    col = sorted((w[1], w[4]) for w in words if re.fullmatch(r'\d{1,2}:\d{2}', w[4]) and abs(w[0]-target_x) <= 6)
+    lo, hi = mins(WIN_START), mins(WIN_END)
+    out = sorted({f"{int(t.split(':')[0]):02d}:{int(t.split(':')[1]):02d}" for _, t in col if lo <= mins(t) <= hi})
+    if not out: return None, "sem horas na janela"
+    return out, "ok"
 
 def send_email(subject, body):
-    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-    port = int(os.environ.get("SMTP_PORT", "587"))
-    user = os.environ.get("SMTP_USER")
-    pw   = os.environ.get("SMTP_PASS")
-    to   = os.environ.get("MAIL_TO", user)
-    frm  = os.environ.get("MAIL_FROM", user)
+    host = os.environ.get("SMTP_HOST","smtp.gmail.com"); port = int(os.environ.get("SMTP_PORT","587"))
+    user = os.environ.get("SMTP_USER"); pw = os.environ.get("SMTP_PASS")
+    to = os.environ.get("MAIL_TO", user); frm = os.environ.get("MAIL_FROM", user)
     if not (user and pw and to):
-        print("[sem SMTP configurado — email que seria enviado:]")
-        print("ASSUNTO:", subject); print(body); return
-    msg = EmailMessage()
-    msg["Subject"], msg["From"], msg["To"] = subject, frm, to
-    msg.set_content(body)
+        print("[SEM SMTP — email que seria enviado:]\nASSUNTO:", subject, "\n"+body); return
+    msg = EmailMessage(); msg["Subject"],msg["From"],msg["To"] = subject,frm,to; msg.set_content(body)
     with smtplib.SMTP(host, port, timeout=60) as s:
         s.starttls(); s.login(user, pw); s.send_message(msg)
     print("Email enviado para", to)
 
+def basename(u): return u.rstrip("/").split("/")[-1].lower()
+
 def main():
-    missing = [k for k, v in {"METRO_STOP": STOP_NAME, "METRO_HEADSIGN": HEADSIGN}.items() if not v]
-    if missing:
-        sys.exit("Faltam secrets obrigatórios: " + ", ".join(missing))
-
-    url = GTFS_URL or discover_gtfs_url(PAGE_URL)
-    print("GTFS:", url)
-    tables = load_gtfs(fetch(url))
-    times, ref, n_stops, n_trips = compute_times(tables)
-    print(f"Data de referência: {ref} | paragens={n_stops} viagens={n_trips}")
-    print("Horários encontrados:", times or "(nenhum — verifica METRO_STOP/METRO_LINE/METRO_HEADSIGN)")
-
-    old = None
+    miss = [k for k,v in {"METRO_STOP":STOP_NAME,"METRO_HEADSIGN":HEADSIGN}.items() if not v]
+    if miss: sys.exit("Faltam secrets obrigatórios: " + ", ".join(miss))
+    old = {}
     if os.path.exists(STATE_FILE):
-        try: old = json.load(open(STATE_FILE, encoding="utf-8")).get("times")
-        except Exception: old = None
+        try: old = json.load(open(STATE_FILE, encoding="utf-8"))
+        except Exception: old = {}
+    old_times, old_pages = old.get("times"), old.get("page_files")
+
+    # GTFS
+    gurl = GTFS_URL or discover_gtfs_url(PAGE_URL)
+    times, ref = compute_times(load_gtfs(fetch(gurl)))
+    gtfs_first = old_times is None
+    gtfs_changed = (old_times is not None) and (times != old_times)
+    print("GTFS:", times, "| first:", gtfs_first, "| changed:", gtfs_changed)
+
+    # Página
+    page_ok = True
+    try:
+        page_files = fetch_pdf_links(WATCH_URL)
+        if not page_files: raise RuntimeError("sem PDFs")
+    except Exception as e:
+        print("Aviso: página vigiada falhou:", e); page_files = old_pages or []; page_ok = False
+    page_changed = page_ok and (old_pages is not None) and (set(page_files) != set(old_pages))
+    new_files = [f for f in page_files if old_pages is not None and f not in old_pages] if page_ok else []
+    new_tt = [f for f in new_files if "horario" in basename(f)]
+    print("Página PDFs:", len(page_files), "| novos horários:", [basename(f) for f in new_tt])
 
     line_txt = f"linha {LINE}" if LINE else "todas as linhas"
     label = f"{STOP_NAME} → {HEADSIGN} ({line_txt})"
 
-    if old is None:
-        send_email(
-            f"🚇 Monitor do metro ativo — {STOP_NAME}",
-            f"Monitorização configurada para {label}.\n\n"
-            f"Horários atuais (janela {WIN_START}–{WIN_END}, dias úteis):\n  "
-            + ", ".join(times) + "\n\nVais ser avisado apenas quando mudarem.")
-    elif times != old:
-        removed = [t for t in old if t not in times]
-        added   = [t for t in times if t not in old]
-        send_email(
-            f"🚇 O horário do teu metro MUDOU — {STOP_NAME}",
-            f"{label}\n\n"
-            f"Antes: {', '.join(old)}\n"
-            f"Agora: {', '.join(times)}\n\n"
-            + (f"Saíram: {', '.join(removed)}\n" if removed else "")
-            + (f"Novos:  {', '.join(added)}\n" if added else "")
-            + f"\n(janela {WIN_START}–{WIN_END}, dias úteis)")
-    else:
-        print("Sem alterações.")
+    # Processa PDFs temporários novos (só se o GTFS não mandou já)
+    temp_hit = None   # (url, times)  weekday com horas extraídas
+    temp_fail = []    # urls weekday que não consegui ler
+    if new_tt and not gtfs_changed and not gtfs_first:
+        for u in new_tt:
+            try: data = fetch(u)
+            except Exception as e: print("download falhou", basename(u), e); temp_fail.append(u); continue
+            res, why = pdf_weekday_times(data)
+            print(f"  {basename(u)} -> {why}" + (f" {res}" if res else ""))
+            if res: temp_hit = (u, res); break
+            if why not in ("não é de dias úteis",): temp_fail.append(u)
 
-    json.dump({"stop": STOP_NAME, "headsign": HEADSIGN, "line": LINE,
-               "times": times, "ref": ref,
-               "updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
-              open(STATE_FILE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    # ---- UM email, GTFS prioritário ----
+    if gtfs_first:
+        send_email(f"🚇 Monitor do metro ativo — {STOP_NAME}",
+            f"Monitorização de {label}.\n\nHorários atuais (janela {WIN_START}–{WIN_END}, dias úteis):\n  "
+            + ", ".join(times) + "\n\nAvisado quando mudarem, e também se sair um horário temporário de obras.")
+    elif gtfs_changed:
+        rem=[t for t in old_times if t not in times]; add=[t for t in times if t not in old_times]
+        send_email(f"🚇 O horário do teu metro MUDOU — {STOP_NAME}",
+            f"{label}\n\nAntes: {', '.join(old_times)}\nAgora: {', '.join(times)}\n\n"
+            + (f"Saíram: {', '.join(rem)}\n" if rem else "") + (f"Novos:  {', '.join(add)}\n" if add else "")
+            + f"\n(janela {WIN_START}–{WIN_END}, dias úteis)")
+    elif temp_hit:
+        u, tt = temp_hit
+        send_email(f"🚇 Horário TEMPORÁRIO esta semana — {STOP_NAME}",
+            f"O Metro publicou um horário temporário de dias úteis (provavelmente obras).\n\n"
+            f"{label}, janela {WIN_START}–{WIN_END}:\n"
+            f"  Esta semana (temporário): {', '.join(tt)}\n"
+            f"  Normal (GTFS):            {', '.join(times)}\n\n"
+            f"Fonte: {u}\n\nQuando terminar, volta ao horário normal automaticamente.")
+    elif temp_fail:
+        send_email("🚇 Novo horário temporário publicado — verifica",
+            "Saiu um PDF de horário novo que não consegui ler automaticamente. Confirma se te afeta:\n"
+            + "\n".join("  " + u for u in temp_fail))
+    elif page_changed:
+        send_email("🚇 A página de horários do Metro mudou — verifica",
+            "Mudou algum ficheiro em:\n  " + WATCH_URL + "\n\nVê se o teu horário foi afetado.")
+    else:
+        print("Sem alterações relevantes.")
+
+    out = dict(old); out.update({"stop":STOP_NAME,"headsign":HEADSIGN,"line":LINE,"times":times,"ref":ref,
+        "updated":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+    if page_ok: out["page_files"] = page_files
+    elif old_pages is not None: out["page_files"] = old_pages
+    json.dump(out, open(STATE_FILE,"w",encoding="utf-8"), ensure_ascii=False, indent=2)
 
 if __name__ == "__main__":
     main()
