@@ -148,6 +148,26 @@ def send_email(subject, body):
 
 def basename(u): return u.rstrip("/").split("/")[-1].lower()
 
+def date_range_from_name(u):
+    """Extrai o intervalo de validade do nome do PDF.
+    'horarios_dias_uteis_30_11_a_04_12_2026.pdf' -> (30/11/2026, 04/12/2026)
+    'horarios_sabado_28_11_2026.pdf'             -> (28/11/2026, 28/11/2026)"""
+    name = basename(u)
+    m = re.search(r'(\d{1,2})_(\d{1,2})_a_(\d{1,2})_(\d{1,2})_(\d{4})', name)
+    if m:
+        d1, mo1, d2, mo2, y = map(int, m.groups())
+        try:
+            s = datetime.date(y, mo1, d1); e = datetime.date(y, mo2, d2)
+            if e < s: e = datetime.date(y + 1, mo2, d2)   # intervalo cruza o ano
+            return s, e
+        except ValueError: return None
+    m = re.search(r'(\d{1,2})_(\d{1,2})_(\d{4})', name)
+    if m:
+        d, mo, y = map(int, m.groups())
+        try: dd = datetime.date(y, mo, d); return dd, dd
+        except ValueError: return None
+    return None
+
 def main():
     miss = [k for k,v in {"METRO_STOP":STOP_NAME,"METRO_HEADSIGN":HEADSIGN}.items() if not v]
     if miss: sys.exit("Faltam secrets obrigatórios: " + ", ".join(miss))
@@ -179,17 +199,30 @@ def main():
     line_txt = f"linha {LINE}" if LINE else "todas as linhas"
     label = f"{STOP_NAME} → {HEADSIGN} ({line_txt})"
 
+    new_other = [f for f in new_files if "horario" not in basename(f)]  # novos PDFs não-horário
+
     # Processa PDFs temporários novos (só se o GTFS não mandou já)
-    temp_hit = None   # (url, times)  weekday com horas extraídas
+    temp_hit = None   # (url, times, label_datas)  weekday com horas extraídas
     temp_fail = []    # urls weekday que não consegui ler
+    today = datetime.date.today()
     if new_tt and not gtfs_changed and not gtfs_first:
-        for u in new_tt:
+        for u in sorted(new_tt):
             try: data = fetch(u)
             except Exception as e: print("download falhou", basename(u), e); temp_fail.append(u); continue
             res, why = pdf_weekday_times(data)
             print(f"  {basename(u)} -> {why}" + (f" {res}" if res else ""))
-            if res: temp_hit = (u, res); break
-            if why not in ("não é de dias úteis",): temp_fail.append(u)
+            if res:
+                rng = date_range_from_name(u)
+                if rng and rng[1] < today:
+                    print("  (intervalo já passou — ignorado)"); continue
+                if rng and rng[0] <= today <= rng[1]:
+                    lbl = f"válido esta semana ({rng[0]:%d/%m} a {rng[1]:%d/%m})"
+                elif rng and today < rng[0]:
+                    lbl = f"válido de {rng[0]:%d/%m} a {rng[1]:%d/%m/%Y}"
+                else:
+                    lbl = "válido esta semana"
+                temp_hit = (u, res, lbl); break
+            if why != "não é de dias úteis": temp_fail.append(u)
 
     # ---- UM email, GTFS prioritário ----
     if gtfs_first:
@@ -203,28 +236,44 @@ def main():
             + (f"Saíram: {', '.join(rem)}\n" if rem else "") + (f"Novos:  {', '.join(add)}\n" if add else "")
             + f"\n(janela {WIN_START}–{WIN_END}, dias úteis)")
     elif temp_hit:
-        u, tt = temp_hit
-        send_email(f"🚇 Horário TEMPORÁRIO esta semana — {STOP_NAME}",
-            f"O Metro publicou um horário temporário de dias úteis (provavelmente obras).\n\n"
+        u, tt, lbl = temp_hit
+        send_email(f"🚇 Horário TEMPORÁRIO — {STOP_NAME} ({lbl})",
+            f"O Metro publicou um horário temporário de dias úteis (provavelmente obras), {lbl}.\n\n"
             f"{label}, janela {WIN_START}–{WIN_END}:\n"
-            f"  Esta semana (temporário): {', '.join(tt)}\n"
-            f"  Normal (GTFS):            {', '.join(times)}\n\n"
-            f"Fonte: {u}\n\nQuando terminar, volta ao horário normal automaticamente.")
+            f"  Temporário: {', '.join(tt)}\n"
+            f"  Normal (GTFS): {', '.join(times)}\n\n"
+            f"Fonte: {u}\n\nNo fim do período, volta ao horário normal automaticamente.")
     elif temp_fail:
         send_email("🚇 Novo horário temporário publicado — verifica",
             "Saiu um PDF de horário novo que não consegui ler automaticamente. Confirma se te afeta:\n"
             + "\n".join("  " + u for u in temp_fail))
-    elif page_changed:
+    elif new_other:
         send_email("🚇 A página de horários do Metro mudou — verifica",
-            "Mudou algum ficheiro em:\n  " + WATCH_URL + "\n\nVê se o teu horário foi afetado.")
+            "Apareceu um ficheiro novo em:\n  " + WATCH_URL + "\n\n"
+            + "\n".join("  " + u for u in new_other) + "\n\nVê se te afeta.")
     else:
         print("Sem alterações relevantes.")
 
-    out = dict(old); out.update({"stop":STOP_NAME,"headsign":HEADSIGN,"line":LINE,"times":times,"ref":ref,
-        "updated":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
-    if page_ok: out["page_files"] = page_files
-    elif old_pages is not None: out["page_files"] = old_pages
-    json.dump(out, open(STATE_FILE,"w",encoding="utf-8"), ensure_ascii=False, indent=2)
+    # --- Gravar estado só quando há mudança real, com heartbeat periódico ---
+    meaningful = (gtfs_first or old_times is None or times != old_times
+                  or (page_ok and old_pages is None)
+                  or (page_ok and old_pages is not None and set(page_files) != set(old_pages)))
+    HEARTBEAT_DAYS = int(os.environ.get("METRO_HEARTBEAT_DAYS", "20"))
+    hb_old = old.get("heartbeat")
+    hb_due = True
+    if hb_old:
+        try: hb_due = (today - datetime.date.fromisoformat(hb_old)).days >= HEARTBEAT_DAYS
+        except Exception: hb_due = True
+    if meaningful or hb_due:
+        out = dict(old); out.update({"stop":STOP_NAME,"headsign":HEADSIGN,"line":LINE,"times":times,"ref":ref,
+            "heartbeat": today.isoformat(),
+            "updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        if page_ok: out["page_files"] = page_files
+        elif old_pages is not None: out["page_files"] = old_pages
+        json.dump(out, open(STATE_FILE,"w",encoding="utf-8"), ensure_ascii=False, indent=2)
+        print("Estado gravado." + (" (heartbeat)" if hb_due and not meaningful else ""))
+    else:
+        print("Nada a gravar (sem mudanças; heartbeat não devido).")
 
 if __name__ == "__main__":
     main()
