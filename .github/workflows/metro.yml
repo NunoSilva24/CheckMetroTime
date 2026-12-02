@@ -2,60 +2,57 @@ name: Vigia horários do metro
 
 on:
   schedule:
-    - cron: "0 6 * * 1-5" # 06:00 de segunda a sexta
-  workflow_dispatch: {} # permite correr à mão no separador Actions
+    - cron: "0 6 * * 1-5"      # 06:00 UTC, segunda a sexta
+  workflow_dispatch: {}
 
 permissions:
-  contents: write # para gravar o state.json de volta no repo
+  contents: write
 
-concurrency: # nunca deixa duas corridas ao mesmo tempo
+concurrency:
   group: metro-watch
   cancel-in-progress: false
-  
+
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Instalar dependências (leitura de PDF)
+        run: pip install pymupdf
+
       - name: Verificar horários
         env:
-          # obrigatórias
-          METRO_STOP: ${{ secrets.METRO_STOP }} # ex.: ISMAI
-          METRO_HEADSIGN: ${{ secrets.METRO_HEADSIGN }} # destino, ex.: Campanhã
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          MAIL_TO: ${{ secrets.MAIL_TO }}
-          # opcionais
-          METRO_LINE: ${{ secrets.METRO_LINE }} # ex.: C, B; vazio = todas as linhas
-          # METRO_WINDOW_START: "07:45"
-          # METRO_WINDOW_END:   "08:45"
-          # SMTP_HOST / SMTP_PORT só se não for Gmail
+          METRO_STOP:     ${{ secrets.METRO_STOP }}       # ex.: Fórum Maia
+          METRO_HEADSIGN: ${{ secrets.METRO_HEADSIGN }}   # destino, ex.: Campanhã
+          SMTP_USER:      ${{ secrets.SMTP_USER }}
+          SMTP_PASS:      ${{ secrets.SMTP_PASS }}
+          MAIL_TO:        ${{ secrets.MAIL_TO }}
+          METRO_LINE:     ${{ secrets.METRO_LINE }}       # ex.: C, B; vazio = todas
+          # METRO_WATCH_URL: por omissão vigia a página 337 (onde os PDFs aparecem)
+          # METRO_WINDOW_START / METRO_WINDOW_END para mudar a janela
         run: python check_metro.py
 
       - name: Gravar estado se mudou
         run: |
           git add state.json
           if git diff --cached --quiet; then
-            echo "Sem alterações no state.json."
-            exit 0
+            echo "Sem alterações."; exit 0
           fi
           git config user.name  "github-actions"
           git config user.email "actions@github.com"
           git commit -m "Atualiza horários do metro"
           for i in 1 2 3 4 5; do
-            if git push; then
-              echo "state.json gravado."
-              exit 0
-            fi
-            echo "push rejeitado (tentativa $i) — a sincronizar e a repetir..."
+            if git push; then echo "gravado."; exit 0; fi
+            echo "push rejeitado (tentativa $i) — sincronizar e repetir..."
             git fetch origin "${GITHUB_REF_NAME}"
             git rebase "origin/${GITHUB_REF_NAME}" || git rebase --abort
             sleep 3
           done
-          echo "Não consegui gravar o state.json após várias tentativas."
-          exit 1
+          echo "Falhou a gravar o state.json."; exit 1
