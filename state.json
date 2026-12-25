@@ -3,14 +3,11 @@
   "headsign": "Campanhã",
   "line": "C",
   "times": [
-    "07:49",
-    "08:02",
-    "08:13",
-    "08:25",
-    "08:38"
+    "07:57",
+    "08:26"
   ],
-  "ref": "2026-12-15",
-  "updated": "2026-12-15T00:30:10Z",
+  "ref": "2026-12-25",
+  "updated": "2026-12-25T13:02:13Z",
   "page_files": [
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/41/mapa_metro_2026.pdf",
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/466/Zonamento_andante_vc.pdf",
@@ -19,5 +16,5 @@
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/808/frequencias_setembro_26.pdf",
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/809/horarios_transportes_alternativos_set2026.pdf"
   ],
-  "heartbeat": "2026-12-15"
+  "heartbeat": "2026-12-25"
 }
