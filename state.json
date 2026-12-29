@@ -9,15 +9,17 @@
     "08:25",
     "08:38"
   ],
-  "ref": "2026-12-28",
-  "updated": "2026-12-28T15:33:50Z",
+  "ref": "2026-12-29",
+  "updated": "2026-12-29T14:31:59Z",
   "page_files": [
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/41/mapa_metro_2026.pdf",
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/466/Zonamento_andante_vc.pdf",
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/471/mapa_de_rede_metro_do_porto.pdf",
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/807/horarios_setembro_26.pdf",
     "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/808/frequencias_setembro_26.pdf",
-    "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/809/horarios_transportes_alternativos_set2026.pdf"
+    "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/809/horarios_transportes_alternativos_set2026.pdf",
+    "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/815/horarios__sabado_02_01_2027_.pdf",
+    "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/816/horarios_dias_uteis_04_a_08_01_2027.pdf"
   ],
-  "heartbeat": "2026-12-28"
+  "heartbeat": "2026-12-29"
 }
